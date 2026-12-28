@@ -92,8 +92,8 @@ function newPC(){
   ]});
   pc.onconnectionstatechange = () => {
     const st = pc.connectionState;
-    if(st === 'connected'){ setLiveSub('Connected'); }
-    if(st === 'failed'){ toast('Connection failed. Same wifi usually fixes it.', 4200); endAll(); }
+    if(st === 'connected'){ setLiveSub('Connected'); if(S.role === 'host') setHostState(true); }
+    if(st === 'failed'){ toast('Connection failed. Same wifi usually fixes it.', 4200); if(S.role === 'host') endSession(); else endAll(); }
     if(st === 'disconnected'){ setLiveSub('Reconnecting…'); }
   };
   return pc;
@@ -190,35 +190,52 @@ async function startHostListener(){
     onMessage: (t, txt) => {
       const msg = parseMsg(txt); if(!msg) return;
       if(msg.t === 'hello'){
-        if(S.live){ S.mq.pub(S.hostTopic, { t:'busy', sid: msg.sid }); return; }
-        S.pendingSid = msg.sid;
-        $('#inc-sub').textContent = (msg.from ? msg.from + ' wants' : 'Someone wants') + ' to see this screen.';
-        openSheet('sheet-incoming');
+        if(!S.live){ S.mq.pub(S.hostTopic, { t:'notsharing', sid: msg.sid }); return; }
+        if(S.pc){ S.mq.pub(S.hostTopic, { t:'busy', sid: msg.sid }); return; }
+        startSession(msg.sid);
       } else if(msg.t === 'answer' && S.pc && msg.sid === S.sid){
         S.pc.setRemoteDescription({ type:'answer', sdp: msg.sdp })
           .then(() => applyQuality(S.quality))
           .catch(e => { console.warn(e); toast('Could not finish the connection'); });
       } else if(msg.t === 'bye' && msg.sid === S.sid && S.live){
-        endAll('They disconnected');
+        endSession('They disconnected');
       }
     }
   });
   S.mq.sub(topic);
 }
-async function allowShare(){
-  const sid = S.pendingSid; closeSheets();
+async function startSharing(){
   if(!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia){
     toast('This browser cannot share a screen. Use Chrome on a laptop or Android.', 5000); return;
   }
   let stream;
   try{ stream = await navigator.mediaDevices.getDisplayMedia({ video:{ frameRate:30 }, audio:false }); }
   catch(e){ toast('Screen sharing was cancelled'); return; }
-  S.role='host'; S.live=true; S.stream=stream; S.sid=sid;
-  screen('scr-host');
+  S.stream = stream; S.role = 'host'; S.live = true;
   const tr = stream.getVideoTracks()[0];
-  tr.onended = () => endAll('You stopped sharing');
+  tr.onended = () => stopSharing('You stopped sharing');
+  $('#hs-user').textContent = S.profile.username;
+  $('#hs-pass').textContent = S.profile.pass;
+  setHostState(false);
+  screen('scr-host');
+  startHostListener();
+}
+
+function setHostState(connected){
+  $('#hs-title').textContent = connected ? 'Sharing this screen' : 'Sharing - waiting';
+  $('#hs-sub').textContent = connected ? ('1 viewer connected · ' + QUALITY[S.quality].label) : 'Waiting for someone to connect';
+  $('#hs-h').textContent = connected ? 'Someone is watching' : 'You are sharing';
+  $('#hs-p').textContent = connected
+    ? 'They can point at things; you will see a dot where they tap.'
+    : 'Waiting for someone to connect with your username and password.';
+  $('#hs-user').textContent = S.profile.username;
+  $('#hs-pass').textContent = S.profile.pass;
+}
+
+async function startSession(sid){
+  S.sid = sid;
   const pc = newPC(); S.pc = pc;
-  S.sender = pc.addTrack(tr, stream);
+  S.sender = pc.addTrack(S.stream.getVideoTracks()[0], S.stream);
   S.dc = pc.createDataChannel('ctl');
   bindDC();
   try{
@@ -227,7 +244,26 @@ async function allowShare(){
     await iceDone(pc);
     S.mq.pub(S.hostTopic, { t:'offer', sid, sdp: pc.localDescription.sdp });
     applyQuality(S.quality);
-  }catch(e){ console.warn(e); toast('Could not start sharing'); endAll(); }
+  }catch(e){ console.warn(e); toast('Could not start sharing'); endSession(); }
+}
+
+function endSession(msg){
+  if(S.dc){ try{ S.dc.close(); }catch(e){} }
+  if(S.pc){ try{ S.pc.close(); }catch(e){} }
+  S.pc = null; S.dc = null; S.sender = null; S.sid = null;
+  clearInterval(S.statsTimer);
+  const p = $('#hostwrap') && $('#hostwrap').querySelector('.ptr'); if(p) p.remove();
+  if(S.live) setHostState(false);
+  if(msg) toast(msg, 3000);
+}
+
+function stopSharing(msg){
+  if(S.stream){ S.stream.getTracks().forEach(t=>{ try{ t.stop(); }catch(e){} }); }
+  S.stream = null;
+  endSession();
+  S.live = false; S.role = null;
+  goHome();
+  if(msg) toast(msg, 3000);
 }
 
 /* ---------- viewer ---------- */
@@ -250,11 +286,11 @@ async function connectTo(){
   clearTimeout(S._waitT);
   S._waitT = setTimeout(()=>{
     if(S.role==='viewer' && !S.pc){
-      closeSheets(); toast('No answer. Check the username and password, and that their app is open on the Home screen.', 6000);
+      closeSheets(); toast('That device is not sharing right now. Check the username and password, and that they tapped Start sharing.', 6000);
       if(S.mq){ try{ S.mq.close(); }catch(e){} S.mq=null; }
       S.role=null;
     }
-  }, 45000);
+  }, 12000);
 }
 async function onViewerMsg(msg){
   if(!S.role || S.role!=='viewer') return;
@@ -274,6 +310,11 @@ async function onViewerMsg(msg){
       await iceDone(pc);
       S.mq.pub(S.topic, { t:'answer', sid:S.sid, sdp: pc.localDescription.sdp });
     }catch(e){ console.warn(e); toast('Could not connect'); endAll(); }
+  } else if(msg.t === 'notsharing' && msg.sid === S.sid){
+    closeSheets(); clearTimeout(S._waitT);
+    toast('That device is not sharing right now.', 5000);
+    if(S.mq){ try{ S.mq.close(); }catch(e){} S.mq=null; }
+    S.role = null;
   } else if(msg.t === 'busy' && msg.sid === S.sid){
     closeSheets(); toast('That device is already sharing with someone else.'); S.role=null;
   } else if(msg.t === 'decline' && msg.sid === S.sid){
@@ -289,7 +330,7 @@ function bindDC(){
     if(m.t === 'point') showHostPointer(m.x, m.y, m.from);
     else if(m.t === 'key') showHostNote(m.text);
     else if(m.t === 'quality'){ S.quality = QUALITY[m.q] ? m.q : S.quality; saveQuality(); applyQuality(S.quality); setLiveSub('Connected'); }
-    else if(m.t === 'bye') endAll('They disconnected');
+    else if(m.t === 'bye'){ if(S.role === 'host') endSession('They disconnected'); else endAll('They disconnected'); }
   };
   dc.onopen = () => setLiveSub('Connected');
 }
@@ -401,10 +442,11 @@ function wire(){
     S.profile.pass = String(Math.floor(100000+Math.random()*900000));
     saveProfile(); goHome(); toast('New password: ' + S.profile.pass, 4200);
   };
-  $('#btn-allow').onclick = allowShare;
+  $('#btn-share').onclick = startSharing;
+  if($('#btn-allow')) $('#btn-allow').onclick = startSharing;
   $('#btn-decline').onclick = () => { if(S.pendingSid && S.mq) S.mq.pub(S.hostTopic, {t:'decline', sid:S.pendingSid}); S.pendingSid=null; closeSheets(); };
   $('#btn-cancel').onclick = () => { if(S.topic && S.mq) S.mq.pub(S.topic,{t:'bye',sid:S.sid}); if(S.mq){try{S.mq.close()}catch(e){}S.mq=null} S.role=null; closeSheets(); };
-  $('#btn-stop-share').onclick = () => endAll('Stopped sharing');
+  $('#btn-stop-share').onclick = () => stopSharing('Stopped sharing');
   $('#btn-lv-back').onclick = () => endAll('Disconnected');
   $('#tb-end').onclick = () => endAll('Disconnected');
   $('#tb-point').onclick = () => { const on=$('#tb-point').classList.toggle('on'); $('#ctlhint').style.display = on?'block':'none'; toast(on?'Point mode on':'Point mode off', 1200); };
