@@ -1,5 +1,6 @@
 'use strict';
 /* PeekDesk v1 - browser screen sharing, no install, no server of our own. */
+const APP_VERSION = '7';
 const $ = s => document.querySelector(s);
 const NTFY = 'https://ntfy.sh';
 const LS = { p:'pd.profile', q:'pd.quality', r:'pd.recent' };
@@ -126,6 +127,7 @@ function goHome(){
   $('#h-av').textContent = (S.profile.name[0]||'?').toUpperCase();
   $('#h-user').textContent = S.profile.username;
   $('#h-pass').textContent = S.profile.pass.replace(/(\d{3})(\d{3})/, '$1 $2');
+  $('#app-version').textContent = 'Version ' + APP_VERSION;
   $('#set-user').textContent = S.profile.username;
   $('#set-pass').textContent = S.profile.pass;
   renderRecents();
@@ -190,9 +192,17 @@ async function startHostListener(){
     onMessage: (t, txt) => {
       const msg = parseMsg(txt); if(!msg) return;
       if(msg.t === 'hello'){
-        if(!S.live){ S.mq.pub(S.hostTopic, { t:'notsharing', sid: msg.sid }); return; }
-        if(S.pc){ S.mq.pub(S.hostTopic, { t:'busy', sid: msg.sid }); return; }
-        startSession(msg.sid);
+        const busyNow = S.pc || S._starting;
+        if(busyNow && msg.sid === S.sid) return;          // retry for the session already starting
+        if(S.live){                                       // already sharing: go straight in
+          if(busyNow){ S.mq.pub(S.hostTopic, { t:'busy', sid: msg.sid }); return; }
+          startSession(msg.sid);
+          return;
+        }
+        S.pendingSid = msg.sid;           // ask first
+        $('#inc-title').textContent = (msg.from || 'Someone') + ' wants to see your screen';
+        $('#inc-sub').innerHTML = 'Only accept if you know them. Your connect password is <b class="mono">' + esc(S.profile.pass) + '</b>.';
+        openSheet('sheet-incoming');
       } else if(msg.t === 'answer' && S.pc && msg.sid === S.sid){
         S.pc.setRemoteDescription({ type:'answer', sdp: msg.sdp })
           .then(() => applyQuality(S.quality))
@@ -203,8 +213,12 @@ async function startHostListener(){
     }
   });
   S.mq.sub(topic);
+  const st = $('#h-status');
+  if(st && !S.live) st.textContent = 'Waiting for someone to connect';
 }
-async function startSharing(){
+async function startSharing(sid){
+  const target = sid || S.pendingSid || null;
+  closeSheets();
   if(!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia){
     toast('This browser cannot share a screen. Use Chrome on a laptop or Android.', 5000); return;
   }
@@ -218,7 +232,8 @@ async function startSharing(){
   $('#hs-pass').textContent = S.profile.pass;
   setHostState(false);
   screen('scr-host');
-  startHostListener();
+  if(target) startSession(target);
+  else startHostListener();
 }
 
 function setHostState(connected){
@@ -233,6 +248,8 @@ function setHostState(connected){
 }
 
 async function startSession(sid){
+  if(S._starting || S.pc) return;
+  S._starting = true;
   S.sid = sid;
   const pc = newPC(); S.pc = pc;
   S.sender = pc.addTrack(S.stream.getVideoTracks()[0], S.stream);
@@ -245,12 +262,13 @@ async function startSession(sid){
     S.mq.pub(S.hostTopic, { t:'offer', sid, sdp: pc.localDescription.sdp });
     applyQuality(S.quality);
   }catch(e){ console.warn(e); toast('Could not start sharing'); endSession(); }
+  finally{ S._starting = false; }
 }
 
 function endSession(msg){
   if(S.dc){ try{ S.dc.close(); }catch(e){} }
   if(S.pc){ try{ S.pc.close(); }catch(e){} }
-  S.pc = null; S.dc = null; S.sender = null; S.sid = null;
+  S.pc = null; S.dc = null; S.sender = null; S.sid = null; S._starting = false;
   clearInterval(S.statsTimer);
   const p = $('#hostwrap') && $('#hostwrap').querySelector('.ptr'); if(p) p.remove();
   if(S.live) setHostState(false);
@@ -283,20 +301,25 @@ async function connectTo(){
     onMessage: (t, txt) => { const m = parseMsg(txt); if(m) onViewerMsg(m); }
   });
   S.mq.sub(S.topic);
+  clearInterval(S._helloT);
+  S._helloT = setInterval(()=>{
+    if(S.role === 'viewer' && !S.pc && S.mq) S.mq.pub(S.topic, { t:'hello', sid:S.sid, from: S.profile ? S.profile.name : 'Someone' });
+  }, 4000);
   clearTimeout(S._waitT);
   S._waitT = setTimeout(()=>{
     if(S.role==='viewer' && !S.pc){
+      clearInterval(S._helloT);
       closeSheets(); toast('That device is not sharing right now. Check the username and password, and that they tapped Start sharing.', 6000);
       if(S.mq){ try{ S.mq.close(); }catch(e){} S.mq=null; }
       S.role=null;
     }
-  }, 12000);
+  }, 10000);
 }
 async function onViewerMsg(msg){
   if(!S.role || S.role!=='viewer') return;
   if(msg.t === 'offer' && msg.sid === S.sid){
     if(S.pc) return;
-    clearTimeout(S._waitT); closeSheets();
+    clearInterval(S._helloT); clearTimeout(S._waitT); closeSheets();
     screen('scr-live');
     $('#lv-title').textContent = 'Live screen';
     setLiveSub('Connecting…');
@@ -311,11 +334,13 @@ async function onViewerMsg(msg){
       S.mq.pub(S.topic, { t:'answer', sid:S.sid, sdp: pc.localDescription.sdp });
     }catch(e){ console.warn(e); toast('Could not connect'); endAll(); }
   } else if(msg.t === 'notsharing' && msg.sid === S.sid){
-    closeSheets(); clearTimeout(S._waitT);
+    closeSheets(); clearTimeout(S._waitT); clearInterval(S._helloT);
     toast('That device is not sharing right now.', 5000);
     if(S.mq){ try{ S.mq.close(); }catch(e){} S.mq=null; }
     S.role = null;
   } else if(msg.t === 'busy' && msg.sid === S.sid){
+    if(S.pc) return;
+    clearInterval(S._helloT);
     closeSheets(); toast('That device is already sharing with someone else.'); S.role=null;
   } else if(msg.t === 'decline' && msg.sid === S.sid){
     closeSheets(); toast('They said not now.'); S.role=null;
@@ -413,7 +438,7 @@ function startStats(){
 function endAll(msg){
   if(S.pc && S.role==='viewer' && S.dc && S.dc.readyState==='open'){ try{ S.dc.send(JSON.stringify({t:'bye'})); }catch(e){} }
   if(S.pc && S.role==='viewer' && S.topic && S.mq) S.mq.pub(S.topic, {t:'bye', sid:S.sid});
-  clearInterval(S.statsTimer);
+  clearInterval(S.statsTimer); clearInterval(S._helloT);
   if(S.dc){ try{ S.dc.close(); }catch(e){} }
   if(S.pc){ try{ S.pc.close(); }catch(e){} }
   if(S.stream){ S.stream.getTracks().forEach(t=>{ try{ t.stop(); }catch(e){} }); }
@@ -442,9 +467,9 @@ function wire(){
     S.profile.pass = String(Math.floor(100000+Math.random()*900000));
     saveProfile(); goHome(); toast('New password: ' + S.profile.pass, 4200);
   };
-  $('#btn-share').onclick = startSharing;
-  if($('#btn-allow')) $('#btn-allow').onclick = startSharing;
-  $('#btn-decline').onclick = () => { if(S.pendingSid && S.mq) S.mq.pub(S.hostTopic, {t:'decline', sid:S.pendingSid}); S.pendingSid=null; closeSheets(); };
+  $('#btn-share').onclick = () => startSharing(null);
+  if($('#btn-allow')) $('#btn-allow').onclick = () => startSharing(S.pendingSid);
+  $('#btn-decline').onclick = () => { if(S.pendingSid && S.mq) S.mq.pub(S.hostTopic, {t:'decline', sid:S.pendingSid}); S.pendingSid=null; closeSheets(); $('#h-status').textContent='Waiting for someone to connect'; };
   $('#btn-cancel').onclick = () => { if(S.topic && S.mq) S.mq.pub(S.topic,{t:'bye',sid:S.sid}); if(S.mq){try{S.mq.close()}catch(e){}S.mq=null} S.role=null; closeSheets(); };
   $('#btn-stop-share').onclick = () => stopSharing('Stopped sharing');
   $('#btn-lv-back').onclick = () => endAll('Disconnected');
@@ -488,4 +513,31 @@ function copy(txt){ if(navigator.clipboard) navigator.clipboard.writeText(txt).t
 loadState(); wire(); buildQualityRows();
 if(!navigator.onLine) $('#banner').classList.add('on');
 if(S.profile) goHome(); else screen('scr-signin');
-if('serviceWorker' in navigator){ window.addEventListener('load', ()=>navigator.serviceWorker.register('sw.js').catch(()=>{})); }
+if('serviceWorker' in navigator){
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  const reloadOnce = () => {
+    if(!hadController || reloaded) return;
+    if(sessionStorage.getItem('pd.reloaded') === APP_VERSION) return;
+    reloaded = true;
+    try{ sessionStorage.setItem('pd.reloaded', APP_VERSION); }catch(e){}
+    location.reload();
+  };
+  navigator.serviceWorker.addEventListener('controllerchange', reloadOnce);
+  window.addEventListener('load', async () => {
+    try{
+      const reg = await navigator.serviceWorker.register('sw.js', { updateViaCache:'none' });
+      reg.addEventListener('updatefound', () => {
+        const nw = reg.installing;
+        if(nw) nw.addEventListener('statechange', () => { if(nw.state === 'installed') reloadOnce(); });
+      });
+      await reg.update();
+      const r = await fetch('index.html?build=' + Date.now(), { cache:'no-store' });
+      if(r.ok){
+        const t = await r.text();
+        const m = t.match(/APP_VERSION = '(\d+)'/);
+        if(m && m[1] !== APP_VERSION) reloadOnce();
+      }
+    }catch(e){}
+  });
+}
