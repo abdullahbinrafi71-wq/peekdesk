@@ -1,4 +1,4 @@
-const CACHE = 'peekdesk-v6';
+const CACHE = 'peekdesk-v7';
 const ASSETS = ['./', './index.html', './app.js', './manifest.json', './inter.woff2', './spacegrotesk.woff2', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {
